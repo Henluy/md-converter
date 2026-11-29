@@ -3,7 +3,8 @@
 import { motion } from 'framer-motion';
 import { BookOpen, FileText } from 'lucide-react';
 import { useCallback } from 'react';
-import { useDropzone } from 'react-dropzone';
+import { ErrorCode, type FileRejection, useDropzone } from 'react-dropzone';
+import { toast } from 'sonner';
 
 import {
   ALLOWED_EXTENSIONS,
@@ -76,6 +77,40 @@ export function DropZone({
     [onFilesSelected],
   );
 
+  // Refused files used to vanish without a word (wrong type, too big…).
+  const onDropRejected = useCallback(
+    (rejections: FileRejection[]) => {
+      if (rejections.length === 0) return;
+      const tooMany = rejections.some((r) =>
+        r.errors.some((e) => e.code === ErrorCode.TooManyFiles),
+      );
+      if (tooMany) {
+        toast.error('Trop de fichiers', {
+          description: `${MAX_FILES_PER_JOB} fichiers au plus par conversion.`,
+        });
+        return;
+      }
+      const lines = rejections.slice(0, 5).map(({ file, errors }) => {
+        const reason = errors.some((e) => e.code === ErrorCode.FileTooLarge)
+          ? `plus de ${Math.round(MAX_FILE_SIZE_BYTES / 1024 / 1024)} Mo`
+          : errors.some((e) => e.code === ErrorCode.FileInvalidType)
+            ? `type non accepté (${config.extensions.join(', ')})`
+            : errors[0]?.message ?? 'refusé';
+        return `${file.name} : ${reason}`;
+      });
+      const more = rejections.length > 5 ? `\n… et ${rejections.length - 5} autre(s)` : '';
+      toast.error(
+        rejections.length === 1 ? 'Fichier refusé' : `${rejections.length} fichiers refusés`,
+        {
+          description: (
+            <span style={{ whiteSpace: 'pre-line' }}>{lines.join('\n') + more}</span>
+          ),
+        },
+      );
+    },
+    [config.extensions],
+  );
+
   const {
     getRootProps,
     getInputProps,
@@ -85,6 +120,7 @@ export function DropZone({
     open,
   } = useDropzone({
     onDrop,
+    onDropRejected,
     accept: config.accept,
     maxFiles: MAX_FILES_PER_JOB,
     maxSize: MAX_FILE_SIZE_BYTES,

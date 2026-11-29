@@ -105,18 +105,27 @@ def write_cleaned_markdown(
 ) -> None:
     """Clean ``raw_text`` and write it to ``output_path``.
 
-    If the cleaner asks us to rename the media folder (it always does so
-    when the converter scattered images under ``…_media/``) and the caller
-    passed a ``media_dir`` that still exists, we rename it to the flat
-    ``media`` form so the rewritten image references resolve.
+    When the converter extracted images into ``media_dir`` (always
+    :func:`media_dir_for` ``output_path``), every image reference is
+    rewritten to the *relative* form ``<media_dir.name>/<file>``.
+
+    Each output file keeps its own media folder. The old behaviour collapsed
+    every file of a job into one shared ``media/`` folder: the second file of
+    a job then silently displayed the first file's images.
     """
-    result = clean_markdown(raw_text)
+    if media_dir is None:
+        result = clean_markdown(raw_text)
+    else:
+        result = clean_markdown(raw_text, media_dir_name=media_dir.name)
     output_path.write_text(result.text, encoding="utf-8")
 
-    if result.media_dir_rename is None or media_dir is None:
-        return
 
-    _, new_name = result.media_dir_rename
-    new_dir = output_path.parent / new_name
-    if media_dir.exists() and not new_dir.exists() and media_dir != new_dir:
-        media_dir.rename(new_dir)
+def media_dir_for(output_path: Path) -> Path:
+    """The per-file folder holding the images extracted for ``output_path``."""
+    return output_path.parent / f"{output_path.stem}_media"
+
+
+#: Image files a converter may extract; the only ones the API serves.
+MEDIA_EXTENSIONS = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp"}
+)

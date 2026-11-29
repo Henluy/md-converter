@@ -11,6 +11,7 @@ export const API_BASE_URL =
 
 export const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB
 export const MAX_FILES_PER_JOB = 50;
+export const MAX_JOB_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB, sum of a job's files
 export const ALLOWED_EXTENSIONS = ['.epub', '.pdf', '.docx', '.html', '.txt'] as const;
 // Accepted input when exporting (markdown → PDF/DOCX/EPUB).
 export const EXPORT_INPUT_EXTENSIONS = ['.md', '.markdown'] as const;
@@ -82,6 +83,17 @@ async function unwrap<T>(response: Response): Promise<T> {
 /** Build a download URL for a single converted file. */
 export function fileDownloadUrl(fileId: string): string {
   return `${API_BASE_URL}/api/files/${fileId}/download`;
+}
+
+/** URL of one image extracted from a converted file (preview). */
+export function fileMediaUrl(fileId: string, name: string): string {
+  let decoded = name;
+  try {
+    decoded = decodeURIComponent(name); // markdown may already %-encode it
+  } catch {
+    // malformed escape: keep the raw name
+  }
+  return `${API_BASE_URL}/api/files/${fileId}/media/${encodeURIComponent(decoded)}`;
 }
 
 /** Build a download URL for a job-level zip of all produced markdown files. */

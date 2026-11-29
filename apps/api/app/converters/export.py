@@ -144,7 +144,13 @@ class MarkdownExportConverter(BaseConverter):
 
         cmd = [
             self._binary,
-            f"--from={self.INPUT_FORMAT}",
+            # Raw HTML is dropped: with the PDF engine, WeasyPrint itself would
+            # fetch whatever it points at (e.g. <link rel="attachment"
+            # href="file:///…"> embeds any local file into the PDF).
+            f"--from={self.INPUT_FORMAT}-raw_html",
+            # --sandbox: pandoc reads only the files on its command line —
+            # no local files or URLs referenced from the markdown.
+            "--sandbox",
             "--standalone",
             "--metadata",
             f"title={title}",

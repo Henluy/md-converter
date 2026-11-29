@@ -243,6 +243,7 @@ function FilePreview({ fileId }: { fileId: string }) {
   return (
     <MarkdownPreview
       content={content.data ?? ''}
+      fileId={fileId}
       downloadUrl={fileDownloadUrl(fileId)}
     />
   );

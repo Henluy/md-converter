@@ -7,7 +7,12 @@ import { toast } from 'sonner';
 
 import { DropZone } from '@/components/upload/drop-zone';
 import { StagedFiles } from '@/components/upload/staged-files';
-import { TARGET_FORMATS, type TargetFormat } from '@/lib/api-client';
+import {
+  MAX_FILES_PER_JOB,
+  MAX_JOB_SIZE_BYTES,
+  TARGET_FORMATS,
+  type TargetFormat,
+} from '@/lib/api-client';
 import { useCreateJob } from '@/lib/hooks/use-create-job';
 import { cn } from '@/lib/utils';
 
@@ -50,18 +55,32 @@ export function UploadPanel() {
   };
 
   const onFilesSelected = (files: File[]) => {
-    setStaged((current) => {
-      const seen = new Set(current.map((f) => `${f.name}|${f.size}`));
-      const merged = [...current];
-      for (const file of files) {
-        const key = `${file.name}|${file.size}`;
-        if (!seen.has(key)) {
-          merged.push(file);
-          seen.add(key);
-        }
+    // Each drop is capped by the drop zone, but several drops add up: enforce
+    // the API's per-job limits here, or the upload fails with a 400.
+    const seen = new Set(staged.map((f) => `${f.name}|${f.size}`));
+    const merged = [...staged];
+    let totalBytes = staged.reduce((sum, f) => sum + f.size, 0);
+    let skipped = 0;
+    for (const file of files) {
+      const key = `${file.name}|${file.size}`;
+      if (seen.has(key)) continue;
+      if (
+        merged.length >= MAX_FILES_PER_JOB ||
+        totalBytes + file.size > MAX_JOB_SIZE_BYTES
+      ) {
+        skipped += 1;
+        continue;
       }
-      return merged;
-    });
+      merged.push(file);
+      seen.add(key);
+      totalBytes += file.size;
+    }
+    if (skipped > 0) {
+      toast.warning(`${skipped} fichier(s) non ajouté(s)`, {
+        description: `Une conversion accepte ${MAX_FILES_PER_JOB} fichiers et ${Math.round(MAX_JOB_SIZE_BYTES / 1024 / 1024)} Mo au plus.`,
+      });
+    }
+    setStaged(merged);
   };
 
   const onRemove = (index: number) => {

@@ -9,13 +9,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from slowapi import Limiter
+from kombu.exceptions import OperationalError as BrokerError
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app import __version__
 from app.config import get_settings
 from app.db import dispose_engine
+from app.rate_limit import limiter
 from app.routes import files_router, health_router, jobs_router
 
 logger = logging.getLogger(__name__)
@@ -36,11 +37,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
-
-    limiter = Limiter(
-        key_func=get_remote_address,
-        default_limits=[f"{settings.rate_limit_per_minute}/minute"],
-    )
 
     app = FastAPI(
         title="md-converter API",
@@ -67,6 +63,24 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={"detail": "Rate limit exceeded", "limit": str(exc.detail)},
+        )
+
+    @app.exception_handler(OperationalError)
+    @app.exception_handler(InterfaceError)
+    async def _db_unavailable(_req: Request, exc: Exception) -> JSONResponse:
+        # Postgres down or restarting: a clear, retryable 503 instead of 500.
+        logger.error("database unavailable: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Database unavailable, retry in a moment"},
+        )
+
+    @app.exception_handler(BrokerError)
+    async def _broker_unavailable(_req: Request, exc: Exception) -> JSONResponse:
+        logger.error("task broker unavailable: %s", exc)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Task queue (Redis) unavailable, retry in a moment"},
         )
 
     @app.exception_handler(Exception)

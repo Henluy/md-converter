@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import FileResponse, PlainTextResponse
 
 from app.config import get_settings
-from app.converters.base import sanitise_filename
+from app.converters.base import MEDIA_EXTENSIONS, media_dir_for, sanitise_filename
 from app.db_sync import sync_session_scope
 from app.security import PathTraversalError, safe_resolve_relative
 from app.services import get_file
@@ -42,7 +42,7 @@ def _media_type_for(suffix: str) -> str:
     response_class=PlainTextResponse,
     summary="Return the generated markdown for one file",
 )
-async def get_file_content_route(file_id: UUID) -> PlainTextResponse:
+def get_file_content_route(file_id: UUID) -> PlainTextResponse:
     settings = get_settings()
     with sync_session_scope() as session:
         file_row = get_file(session, file_id)
@@ -72,7 +72,7 @@ async def get_file_content_route(file_id: UUID) -> PlainTextResponse:
             status.HTTP_404_NOT_FOUND, "output file missing on disk"
         )
 
-    text = absolute.read_text(encoding="utf-8")
+    text = absolute.read_text(encoding="utf-8", errors="replace")
     return PlainTextResponse(
         text,
         media_type="text/markdown; charset=utf-8",
@@ -83,12 +83,68 @@ async def get_file_content_route(file_id: UUID) -> PlainTextResponse:
     )
 
 
+_MEDIA_TYPES_IMAGES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+
+
+@router.get(
+    "/{file_id}/media/{name}",
+    response_class=FileResponse,
+    summary="Serve one image extracted from a converted file",
+)
+def get_file_media_route(file_id: UUID, name: str) -> FileResponse:
+    """Images referenced by the markdown as ``<stem>_media/<name>``.
+
+    The preview rewrites those relative references to this route. ``name`` is
+    a bare filename: anything with a path component or a non-image extension
+    is refused, and the final path is still checked by safe_resolve_relative.
+    """
+    settings = get_settings()
+    suffix = Path(name).suffix.lower()
+    if Path(name).name != name or suffix not in MEDIA_EXTENSIONS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid media name")
+
+    with sync_session_scope() as session:
+        file_row = get_file(session, file_id)
+        if file_row is None or not file_row.output_path:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "file not found")
+        output_relative = Path(file_row.output_path)
+
+    media_relative = media_dir_for(output_relative)
+    # Jobs converted before per-file media folders shared one ``media/``.
+    candidates = (media_relative / name, output_relative.parent / "media" / name)
+    for relative in candidates:
+        try:
+            absolute = safe_resolve_relative(settings.data_dir, relative)
+        except PathTraversalError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid media name") from exc
+        if absolute.is_file():
+            return FileResponse(
+                path=str(absolute),
+                media_type=_MEDIA_TYPES_IMAGES.get(suffix, "application/octet-stream"),
+                headers={
+                    "Cache-Control": "private, max-age=3600",
+                    # SVG can carry scripts: never let it run as a page.
+                    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+    raise HTTPException(status.HTTP_404_NOT_FOUND, "media not found")
+
+
 @router.get(
     "/{file_id}/download",
     response_class=FileResponse,
     summary="Download the generated markdown as an attachment",
 )
-async def download_file_route(file_id: UUID) -> FileResponse:
+def download_file_route(file_id: UUID) -> FileResponse:
     settings = get_settings()
     with sync_session_scope() as session:
         file_row = get_file(session, file_id)

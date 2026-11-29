@@ -130,3 +130,44 @@ def test_default_upload_rejects_markdown(markdown_file: Path) -> None:
     # The import path (document → markdown) must NOT accept a .md upload.
     with pytest.raises(UnsupportedExtensionError):
         validate_upload(markdown_file)
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "expected"),
+    [
+        # libmagic: text/csv
+        ("table.md", "a,b,c\n1,2,3\n4,5,6\n", "text/markdown"),
+        # libmagic: text/x-script.python
+        ("notes.txt", "#!/usr/bin/env python\nimport os\nprint(1)\n", "text/plain"),
+        # libmagic: text/plain
+        ("page.html", "<!-- c -->\n<div><p>Bonjour</p></div>\n", "text/html"),
+    ],
+)
+def test_text_files_with_a_surprising_text_sniff_are_accepted(
+    tmp_path: Path, name: str, content: str, expected: str
+) -> None:
+    """Regression: valid text files were refused because libmagic guessed a
+    more specific text subtype than the one mapped to the extension."""
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    validate = validate_markdown_input if name.endswith(".md") else validate_upload
+    assert validate(path).mime_type == expected
+
+
+def test_binary_renamed_as_text_is_still_refused(tmp_path: Path) -> None:
+    fake = _make_file(tmp_path / "fake.txt", _PDF_BYTES)
+    with pytest.raises(MimeTypeMismatchError):
+        validate_upload(fake)
+
+
+def test_relative_data_dir_is_anchored_at_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``DATA_DIR=./data`` must not depend on the process's working directory."""
+    from app.config import REPO_ROOT, get_settings
+
+    monkeypatch.setenv("DATA_DIR", "./data")
+    monkeypatch.chdir("/")
+    get_settings.cache_clear()
+    try:
+        assert get_settings().data_dir == (REPO_ROOT / "data").resolve()
+    finally:
+        get_settings.cache_clear()

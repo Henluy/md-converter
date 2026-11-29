@@ -30,15 +30,14 @@ from app.converters import (
     ConversionError,
     ConversionResult,
     ConverterRouter,
-    ConverterUnavailableError,
     FormatNotSupportedError,
     OutputFormat,
     build_default_registry,
 )
 from app.db_sync import sync_session_scope
+from app.models.db import FileStatus
 from app.processors import QualityAssessment, assess_quality
 from app.security import (
-    FileValidationError,
     PathTraversalError,
     safe_resolve_relative,
     validate_markdown_input,
@@ -66,6 +65,19 @@ RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
     TimeoutError,  # builtin — socket timeouts to DB/broker
 )
 MAX_RETRIES = 3
+
+_TERMINAL_FILE_STATUSES = frozenset({FileStatus.done.value, FileStatus.failed.value})
+
+
+def _record_failure(file_uuid: UUID, job_uuid: UUID, message: str) -> None:
+    """Mark the file failed + recompute its job (best effort: the DB itself
+    may be the thing that is failing)."""
+    try:
+        with sync_session_scope() as session:
+            fail_file(session, file_uuid, error_message=message[:2000])
+            recompute_job_status(session, job_uuid)
+    except Exception:
+        logger.exception("could not record failure for file_id=%s", file_uuid)
 
 
 def _assess(input_path: Path, result: ConversionResult) -> QualityAssessment:
@@ -159,6 +171,35 @@ def convert_file_task(
         if file_row is None:
             raise LookupError(f"file_id={file_id} not found")
         job_uuid = file_row.job_id
+
+        # Idempotence: with acks_late a finished task can be redelivered
+        # (worker restart before the ack). Never redo it, never count twice.
+        if file_row.status in _TERMINAL_FILE_STATUSES:
+            logger.info(
+                "task=%s skip file_id=%s already %s",
+                self.request.id, file_id, file_row.status,
+            )
+            return {"file_id": file_id, "job_id": str(job_uuid), "skipped": True}
+
+        # A redelivered message for a file still "processing" means the
+        # previous attempt died (hard time limit, OOM, crash). Running it
+        # again would loop forever on the same poisonous file: fail it.
+        delivery_info = getattr(self.request, "delivery_info", None) or {}
+        if (
+            file_row.status == FileStatus.processing.value
+            and delivery_info.get("redelivered")
+        ):
+            fail_file(
+                session,
+                file_uuid,
+                error_message=(
+                    "WorkerLost: the previous attempt was killed "
+                    "(time limit or crash) — file not retried"
+                ),
+            )
+            recompute_job_status(session, job_uuid)
+            return {"file_id": file_id, "job_id": str(job_uuid), "skipped": True}
+
         job_row = get_job(session, job_uuid)
         if job_row is not None:
             target_format = job_row.target_format
@@ -207,28 +248,30 @@ def convert_file_task(
             converter = decision.converter
             converter_name = decision.converter_name
             conversion_label = str(decision.target_format)
-        try:
-            result = converter.convert(input_path, output_dir)
-        except SoftTimeLimitExceeded as exc:
-            raise ConversionError("Converter exceeded the soft time limit") from exc
-    except (
-        ConversionError,
-        ConverterUnavailableError,
-        FormatNotSupportedError,
-        FileValidationError,
-        PathTraversalError,
-    ) as exc:
+        result = converter.convert(input_path, output_dir)
+        # Quality scoring is markdown-specific; for export the output is a
+        # binary document, so we skip it.
+        quality = None if is_export else _assess(input_path, result)
+    except SoftTimeLimitExceeded as exc:
+        _record_failure(
+            file_uuid, job_uuid, "ConversionError: converter exceeded the soft time limit"
+        )
+        raise ConversionError("Converter exceeded the soft time limit") from exc
+    except RETRYABLE_ERRORS as exc:
+        # Transient infra error: let Celery retry, but once the retries are
+        # spent record the failure so the job can still finish.
+        if self.request.retries >= MAX_RETRIES:
+            _record_failure(file_uuid, job_uuid, f"{type(exc).__name__}: {exc}")
+        raise
+    except Exception as exc:
+        # Known conversion errors AND anything unexpected (e.g. pymupdf's bare
+        # ValueError on an encrypted PDF): always record the failure, or the
+        # file stays "processing" forever and the UI polls without end.
         logger.exception("task=%s conversion failed", self.request.id)
-        with sync_session_scope() as session:
-            fail_file(session, file_uuid, error_message=f"{type(exc).__name__}: {exc}")
-            recompute_job_status(session, job_uuid)
+        _record_failure(file_uuid, job_uuid, f"{type(exc).__name__}: {exc}")
         raise
 
-    # ---- 3. Assess quality + persist success ---------------------------
-    # Quality scoring is markdown-specific; for export the output is a binary
-    # document, so we skip it.
-    quality = None if is_export else _assess(input_path, result)
-
+    # ---- 3. Persist success -------------------------------------------
     output_relative = str(result.output_path.relative_to(settings.data_dir))
     with sync_session_scope() as session:
         complete_file(

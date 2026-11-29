@@ -31,21 +31,33 @@ def pytest_configure(config: pytest.Config) -> None:
         pass
 
 
+_EXIT_STATUS: int = 0
+
+
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Remember the exit status; the hard exit happens in ``pytest_unconfigure``."""
+    del session
+    global _EXIT_STATUS
+    _EXIT_STATUS = int(exitstatus)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config: pytest.Config) -> None:
     """Skip Python's normal shutdown to dodge a pymupdf finaliser SIGSEGV.
 
     PyMuPDF's atexit/finalisation crashes on macOS aarch64 (Python 3.11+).
-    The crash happens AFTER the test summary is printed and AFTER all
-    fixtures tore down, so we can safely short-circuit via ``os._exit`` to
-    surface the real test exit status to CI.
+    We short-circuit via ``os._exit`` to surface the real exit status to CI.
+    This MUST run in ``pytest_unconfigure``: the terminal reporter prints the
+    failure tracebacks and the summary at the end of ``pytest_sessionfinish``,
+    so exiting there used to hide every failure.
     """
-    del session
+    del config
     import os
     import sys
 
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(exitstatus)
+    os._exit(_EXIT_STATUS)
 
 # Seed env BEFORE the app modules import settings.
 os.environ.setdefault(
@@ -72,7 +84,11 @@ def _reset_settings_cache() -> Iterator[None]:
 async def client() -> AsyncIterator[AsyncClient]:
     """In-process AsyncClient against the FastAPI ASGI app."""
     from app.main import create_app
+    from app.rate_limit import limiter
 
+    # The limiter is process-global: start each test with fresh counters so a
+    # long suite never trips the per-minute upload limit.
+    limiter.reset()
     app = create_app()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:

@@ -98,3 +98,24 @@ def test_converts_markdown_to_pdf(markdown_file: Path, output_dir: Path) -> None
     # ("WARNING: Ignored ...") — pure noise the user can't act on. It must not
     # leak into the surfaced warnings.
     assert all(not w.startswith("WARNING:") for w in result.warnings)
+
+
+def test_export_is_sandboxed_and_drops_raw_html(tmp_path: Path) -> None:
+    """A markdown file must not be able to pull local files into the export."""
+    import shutil
+    import zipfile
+
+    if shutil.which("pandoc") is None:
+        pytest.skip("pandoc not installed")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP-SECRET-CONTENT", encoding="utf-8")
+    md = tmp_path / "evil.md"
+    md.write_text(
+        f'# Evil\n\n<link rel="attachment" href="file://{secret}">\n\n'
+        f"![leak]({secret})\n",
+        encoding="utf-8",
+    )
+    result = MarkdownExportConverter("docx").convert(md, tmp_path / "out")
+    with zipfile.ZipFile(result.output_path) as docx:
+        blob = b"".join(docx.read(n) for n in docx.namelist())
+    assert b"TOP-SECRET-CONTENT" not in blob

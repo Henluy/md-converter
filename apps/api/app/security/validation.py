@@ -74,6 +74,17 @@ _LENIENT_MIME_EQUIVALENCES: dict[str, frozenset[str]] = {
     ".markdown": frozenset({"text/plain", "text/markdown", "text/x-markdown"}),
 }
 
+# Text formats: libmagic only *guesses* a text subtype from the first bytes
+# (a markdown table → text/csv, a .txt holding code → text/x-script.python,
+# an HTML fragment → text/plain). For these extensions any ``text/*`` sniff is
+# accepted and normalised to the canonical type; binaries are still refused.
+_TEXT_CANONICAL_MIME: dict[str, str] = {
+    ".txt": "text/plain",
+    ".html": "text/html",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+}
+
 _MAGIC = magic.Magic(mime=True)
 _SNIFF_BYTES = 4096
 
@@ -155,6 +166,9 @@ def detect_format(
     mime_ok = mime in accepted_for_ext and (
         bool(accepted_for_ext & mimes) or mime in mimes
     )
+    if not mime_ok and ext in _TEXT_CANONICAL_MIME and mime.startswith("text/"):
+        mime = _TEXT_CANONICAL_MIME[ext]
+        mime_ok = True
     if not mime_ok:
         # libmagic's buffer sniff is inconclusive (typically octet-stream on a
         # streaming ZIP). Fall back to the authoritative container check before

@@ -22,3 +22,7 @@ class ConversionError(ConverterError):
         super().__init__(message)
         self.returncode = returncode
         self.stderr = stderr
+
+
+class EncryptedPdfError(ConversionError):
+    """The PDF is password-protected: nothing can be read without the password."""

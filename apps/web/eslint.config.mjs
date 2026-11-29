@@ -9,7 +9,10 @@ const compat = new FlatCompat({
   baseDirectory: __dirname,
 });
 
-export default [
+const config = [
+  {
+    ignores: ['.next/**', 'node_modules/**', 'next-env.d.ts', 'drizzle/**'],
+  },
   ...compat.extends('next/core-web-vitals', 'next/typescript'),
   {
     rules: {
@@ -21,3 +24,5 @@ export default [
     },
   },
 ];
+
+export default config;

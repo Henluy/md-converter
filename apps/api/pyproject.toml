@@ -103,7 +103,7 @@ filterwarnings = [
 # Mypy
 # --------------------------------------------------------------------------
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 strict = true
 warn_return_any = true
 warn_unused_ignores = true
@@ -112,6 +112,6 @@ plugins = ["pydantic.mypy"]
 exclude = ["tests/"]
 
 [[tool.mypy.overrides]]
-module = ["slowapi.*", "celery.*", "pymupdf.*", "pymupdf4llm.*", "markitdown.*"]
+module = ["slowapi.*", "celery.*", "kombu.*", "pymupdf.*", "pymupdf4llm.*", "markitdown.*"]
 ignore_missing_imports = true
 follow_imports = "skip"

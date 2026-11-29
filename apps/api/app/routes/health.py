@@ -7,7 +7,7 @@ from sqlalchemy import text
 
 from app import __version__
 from app.config import get_settings
-from app.db import get_engine
+from app.db_sync import get_sync_engine
 from app.models.api import HealthResponse, ReadinessResponse
 
 router = APIRouter(tags=["health"])
@@ -21,12 +21,15 @@ async def health() -> HealthResponse:
 
 
 @router.get("/readiness", response_model=ReadinessResponse)
-async def readiness() -> ReadinessResponse:
-    """Readiness probe — DB reachable."""
+def readiness() -> ReadinessResponse:
+    """Readiness probe — DB reachable through the engine the app really uses.
+
+    Every route and the worker talk to Postgres through the sync (psycopg)
+    engine; this probe used to test the async (asyncpg) one instead.
+    """
     try:
-        engine = get_engine()
-        async with engine.connect() as conn:
-            await conn.execute(text("select 1"))
+        with get_sync_engine().connect() as conn:
+            conn.execute(text("select 1"))
     except Exception as exc:
         return ReadinessResponse(
             status="degraded",
