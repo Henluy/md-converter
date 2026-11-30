@@ -36,12 +36,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH=/app
 
-# System deps: libmagic (file-type sniffing), pandoc (EPUB→MD), curl (healthcheck).
+# System deps: libmagic (file-type sniffing), pandoc (EPUB→MD + export),
+# curl (healthcheck). pandoc comes from the official release, not Debian's
+# package: the Debian build reads its templates from /usr/share/pandoc, which
+# `pandoc --sandbox` (used by the export) forbids.
+ARG PANDOC_VERSION=3.14
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libmagic1 \
-        pandoc \
         curl \
         ca-certificates \
+    && arch="$(dpkg --print-architecture)" \
+    && curl -fsSL -o /tmp/pandoc.deb \
+        "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-1-${arch}.deb" \
+    && apt-get install -y /tmp/pandoc.deb \
+    && rm -f /tmp/pandoc.deb \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 
