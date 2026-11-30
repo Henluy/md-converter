@@ -70,14 +70,18 @@ def _build_pdf_with_image(path: Path) -> Path:
 def test_extracts_embedded_images_to_media_dir(
     tmp_path: Path, output_dir: Path
 ) -> None:
-    """Text-native PDFs must keep their images — extracted to a flat media/
-    folder and referenced from the markdown (parity with the EPUB path)."""
+    """Text-native PDFs must keep their images — extracted to the file's own
+    ``<output stem>_media/`` folder and referenced relatively from the markdown
+    (parity with the EPUB path)."""
+    from app.converters.base import media_dir_for
+
     pdf = _build_pdf_with_image(tmp_path / "with_image.pdf")
     converter = PymuPdfConverter()
     result = converter.convert(pdf, output_dir)
 
     md = result.output_path.read_text(encoding="utf-8")
-    media_dir = output_dir / "media"
-    assert media_dir.is_dir(), "images should be extracted to a media/ folder"
-    assert any(media_dir.iterdir()), "media/ should contain at least one image"
-    assert "media/" in md, "markdown should reference the extracted images"
+    media_dir = media_dir_for(result.output_path)
+    assert media_dir.is_dir(), "images should be extracted to the per-file media folder"
+    assert any(media_dir.iterdir()), "the media folder should contain at least one image"
+    assert f"]({media_dir.name}/" in md, "markdown should reference the extracted images"
+    assert str(output_dir) not in md, "image references must be relative"

@@ -14,10 +14,13 @@ than failing cryptically deep inside pandoc.
 
 from __future__ import annotations
 
+import functools
+import logging
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from enum import StrEnum
@@ -62,7 +65,54 @@ _EXPORT_EXTENSIONS: dict[OutputFormat, str] = {
 # directory doesn't exist, so this is a no-op there.
 _HOMEBREW_LIB = Path("/opt/homebrew/lib")
 
+logger = logging.getLogger(__name__)
+
 _H1 = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
+
+_NO_SANDBOX_WARNING = (
+    "pandoc --sandbox unavailable with this pandoc build: export ran without "
+    "the sandbox (install the official pandoc release to enable it)"
+)
+
+
+@functools.cache
+def sandbox_supported(binary: str, target: OutputFormat) -> bool:
+    """True iff ``pandoc --sandbox`` can write ``target`` on this host.
+
+    Distribution packages (Debian/Ubuntu ``pandoc`` + ``pandoc-data``) read
+    their templates and reference.docx from /usr/share/pandoc at run time;
+    the sandbox forbids that read, so *every* export fails. Official pandoc
+    releases (and Homebrew) embed those files and work fine. We probe once
+    per binary/target with a tiny document and fall back to an unsandboxed
+    run (raw HTML still stripped) rather than break exports. The PDF target
+    is probed through pandoc's HTML writer, the part pandoc itself runs.
+    """
+    probe_to = "html" if target is OutputFormat.pdf else target.value
+    try:
+        with tempfile.TemporaryDirectory(prefix="md-converter-probe-") as tmp:
+            src = Path(tmp) / "probe.md"
+            src.write_text("# probe\n\ntext\n", encoding="utf-8")
+            out = Path(tmp) / f"probe.{probe_to}"
+            completed = subprocess.run(  # noqa: S603 — args are fully controlled
+                [
+                    binary, "--sandbox", "--from=gfm", f"--to={probe_to}",
+                    "--standalone", "--metadata", "title=probe",
+                    "--output", str(out), str(src),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            ok = completed.returncode == 0 and out.is_file() and out.stat().st_size > 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if not ok:
+        logger.warning(
+            "pandoc %s cannot export %s with --sandbox; exporting without it",
+            binary, target.value,
+        )
+    return ok
 
 
 def _derive_title(markdown_path: Path, *, fallback: str) -> str:
@@ -144,7 +194,10 @@ class MarkdownExportConverter(BaseConverter):
 
         cmd = [
             self._binary,
-            f"--from={self.INPUT_FORMAT}",
+            # Raw HTML is dropped: with the PDF engine, WeasyPrint itself would
+            # fetch whatever it points at (e.g. <link rel="attachment"
+            # href="file:///…"> embeds any local file into the PDF).
+            f"--from={self.INPUT_FORMAT}-raw_html",
             "--standalone",
             "--metadata",
             f"title={title}",
@@ -154,6 +207,11 @@ class MarkdownExportConverter(BaseConverter):
         ]
         if self._target is OutputFormat.pdf:
             cmd.insert(1, f"--pdf-engine={self._pdf_engine}")
+        # --sandbox: pandoc reads only the files on its command line — no
+        # local files or URLs referenced from the markdown get embedded.
+        sandboxed = sandbox_supported(self._binary, self._target)
+        if sandboxed:
+            cmd.insert(1, "--sandbox")
 
         started = time.monotonic()
         try:
@@ -178,8 +236,12 @@ class MarkdownExportConverter(BaseConverter):
 
         if completed.returncode != 0:
             output_path.unlink(missing_ok=True)
+            last_line = next(
+                (ln for ln in reversed(completed.stderr.splitlines()) if ln.strip()), ""
+            )
             raise ConversionError(
-                "pandoc returned a non-zero exit code",
+                "pandoc returned a non-zero exit code"
+                + (f": {last_line.strip()[:300]}" if last_line else ""),
                 returncode=completed.returncode,
                 stderr=completed.stderr,
             )
@@ -198,6 +260,8 @@ class MarkdownExportConverter(BaseConverter):
             for line in completed.stderr.splitlines()
             if line.strip() and not line.startswith("WARNING:")
         ]
+        if not sandboxed:
+            warnings.append(_NO_SANDBOX_WARNING)
         return ConversionResult(
             output_path=output_path,
             converter=self.name,

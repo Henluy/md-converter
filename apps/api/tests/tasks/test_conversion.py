@@ -193,3 +193,77 @@ def test_task_failed_file_marks_job_failed(
     assert file_after.status == "failed"
     assert file_after.error_message is not None
     assert "MimeTypeMismatch" in file_after.error_message
+
+
+def _job_for(session: Session, data_dir: Path, source: Path, fmt: str) -> tuple[object, object]:
+    staged, relative = _stage(data_dir, source)
+    job = create_job(
+        session,
+        [
+            NewFileSpec(
+                original_filename=source.name,
+                stored_filename=staged.name,
+                original_format=fmt,
+                storage_path=relative,
+                size_bytes=staged.stat().st_size,
+            )
+        ],
+    )
+    session.commit()
+    return job, job.files[0].id
+
+
+def test_task_unexpected_error_marks_file_failed(
+    db_session_sync: Session,
+    override_data_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """A password-protected PDF raises a bare ValueError deep inside pymupdf.
+
+    Regression: unexpected exceptions used to leave the file (and its job)
+    stuck in ``processing`` forever, so the UI polled without end.
+    """
+    import pymupdf
+
+    secret = tmp_path / "secret.pdf"
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Hello secret text " * 20)
+    doc.save(secret, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o")
+    doc.close()
+
+    job, file_id = _job_for(db_session_sync, override_data_dir, secret, ".pdf")
+
+    with pytest.raises(Exception):  # noqa: B017 — any error, as long as it is recorded
+        convert_file_task.apply(kwargs={"file_id": str(file_id)})
+
+    db_session_sync.expire_all()
+    file_after = get_file(db_session_sync, file_id)
+    assert file_after is not None
+    assert file_after.status == "failed"
+    assert file_after.error_message
+    assert "mot de passe" in file_after.error_message
+    refreshed = get_job(db_session_sync, job.id)
+    assert refreshed is not None
+    assert refreshed.status == JobStatus.failed.value
+    assert refreshed.processed_files == 1
+
+
+@pytest.mark.usefixtures("skip_if_no_pandoc")
+def test_task_redelivery_of_finished_file_is_a_noop(
+    db_session_sync: Session,
+    override_data_dir: Path,
+    epub_file: Path,
+) -> None:
+    """acks_late can redeliver a task that already finished: don't redo it
+    and never count the file twice in ``processed_files``."""
+    job, file_id = _job_for(db_session_sync, override_data_dir, epub_file, ".epub")
+
+    convert_file_task.apply(kwargs={"file_id": str(file_id)}).get()
+    second = convert_file_task.apply(kwargs={"file_id": str(file_id)}).get()
+    assert second.get("skipped") is True
+
+    db_session_sync.expire_all()
+    refreshed = get_job(db_session_sync, job.id)
+    assert refreshed is not None
+    assert refreshed.processed_files == 1
+    assert refreshed.status == JobStatus.done.value

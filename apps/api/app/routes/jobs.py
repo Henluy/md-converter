@@ -9,22 +9,36 @@ to poll (ticket 13 will add ``GET /jobs/{id}``).
 
 from __future__ import annotations
 
-import io
 import logging
+import os
+import shutil
+import tempfile
 import uuid
 import zipfile
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from app.config import get_settings
 from app.converters import OutputFormat
-from app.converters.base import sanitise_filename
+from app.converters.base import MEDIA_EXTENSIONS, media_dir_for, sanitise_filename
 from app.db_sync import sync_session_scope
 from app.models.api import FileRead, JobRead
 from app.models.db import FileRow, JobRow
+from app.rate_limit import limiter, write_limit
 from app.security import (
     FileTooLargeError,
     FileValidationError,
@@ -40,8 +54,10 @@ from app.services import (
     NewFileSpec,
     create_job,
     delete_job,
+    fail_file,
     get_job,
     list_jobs,
+    recompute_job_status,
 )
 from app.tasks import convert_file_task
 
@@ -124,7 +140,9 @@ async def _stash_upload(
     status_code=status.HTTP_201_CREATED,
     summary="Create a conversion job from one or more uploaded files",
 )
+@limiter.limit(write_limit)  # type: ignore[untyped-decorator]
 async def create_job_route(
+    request: Request,
     files: list[UploadFile] = File(  # noqa: B008 — FastAPI dependency-injected default
         ..., description="Up to 50 files (max 100 MB each).",
     ),
@@ -198,23 +216,39 @@ async def create_job_route(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
     # ---- 2. Persist the job row ----------------------------------------
-    job_id: UUID
-    try:
+    def _persist() -> tuple[UUID, JobRead, list[UUID]]:
         with sync_session_scope() as session:
             job = create_job(session, specs, target_format=target_format)
-            job_id = job.id
-            response = _job_to_read(job)
-            file_ids = [f.id for f in job.files]
+            return job.id, _job_to_read(job), [f.id for f in job.files]
+
+    try:
+        # Sync SQLAlchemy: run it in the threadpool, not on the event loop.
+        job_id, response, file_ids = await run_in_threadpool(_persist)
     except JobValidationError as exc:
         for p in staged_paths:
             p.unlink(missing_ok=True)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
     # ---- 3. Dispatch one task per file ---------------------------------
-    for file_id in file_ids:
-        convert_file_task.delay(file_id=str(file_id))
-        logger.info("dispatched file_id=%s for job_id=%s", file_id, job_id)
+    def _dispatch() -> None:
+        for index, file_id in enumerate(file_ids):
+            try:
+                convert_file_task.delay(file_id=str(file_id))
+            except Exception:
+                # Redis down: the job row exists but no task will ever run.
+                # Fail the files not yet queued so the job ends, then 503.
+                with sync_session_scope() as session:
+                    for pending in file_ids[index:]:
+                        fail_file(
+                            session,
+                            pending,
+                            error_message="QueueUnavailable: task broker unreachable",
+                        )
+                    recompute_job_status(session, job_id)
+                raise
+            logger.info("dispatched file_id=%s for job_id=%s", file_id, job_id)
 
+    await run_in_threadpool(_dispatch)
     return response
 
 
@@ -223,7 +257,7 @@ async def create_job_route(
     response_model=list[JobRead],
     summary="List recent jobs (newest first)",
 )
-async def list_jobs_route(
+def list_jobs_route(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> list[JobRead]:
@@ -236,7 +270,7 @@ async def list_jobs_route(
     response_model=JobRead,
     summary="Fetch a job and its files",
 )
-async def get_job_route(job_id: UUID) -> JobRead:
+def get_job_route(job_id: UUID) -> JobRead:
     with sync_session_scope() as session:
         job = get_job(session, job_id)
         if job is None:
@@ -249,7 +283,9 @@ async def get_job_route(job_id: UUID) -> JobRead:
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete a job, its files rows, and the files on disk",
 )
-async def delete_job_route(job_id: UUID) -> None:
+@limiter.limit(write_limit)  # type: ignore[untyped-decorator]
+def delete_job_route(request: Request, job_id: UUID) -> None:
+    del request  # consumed by the rate limiter
     settings = get_settings()
     try:
         with sync_session_scope() as session:
@@ -276,77 +312,88 @@ async def delete_job_route(job_id: UUID) -> None:
                     "could not delete %s for job_id=%s: %s", absolute, job_id, exc
                 )
 
-    # Also drop the per-job output directory if it's now empty.
+    # Drop the whole per-job output directory: it also holds the per-file
+    # ``<stem>_media/`` image folders, which the loop above does not list.
+    # Leaving them behind made the data dir grow without end.
     try:
         output_dir = safe_resolve_relative(
             settings.data_dir, f"output/{job_id}"
         )
-        if output_dir.is_dir() and not any(output_dir.iterdir()):
-            output_dir.rmdir()
-    except (PathTraversalError, OSError):
-        pass
+        if output_dir.is_dir():
+            shutil.rmtree(output_dir)
+    except (PathTraversalError, OSError) as exc:
+        logger.warning("could not remove output dir for job_id=%s: %s", job_id, exc)
 
 
 @router.get(
     "/{job_id}/download",
-    summary="Download every produced markdown file as a single .zip",
+    summary="Download every produced file (and its images) as a single .zip",
 )
-async def download_job_zip_route(job_id: UUID) -> StreamingResponse:
-    """Streams a ZIP archive — original filenames inside, .md extension."""
+def download_job_zip_route(job_id: UUID) -> FileResponse:
+    """Builds the ZIP in a temporary file (not in RAM), then streams it.
+
+    Each markdown keeps its ``<stem>_media/`` folder next to it, so the image
+    references inside the archive resolve.
+    """
     settings = get_settings()
     with sync_session_scope() as session:
         job = get_job(session, job_id)
         if job is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
-        ready_files = [f for f in job.files if f.output_path]
-        if not ready_files:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT, "no converted file is available yet"
-            )
+        ready_files = [
+            (f.original_filename, f.output_path) for f in job.files if f.output_path
+        ]
+    if not ready_files:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "no converted file is available yet"
+        )
 
-        # Resolve every path inside the request handler — guards against
-        # tampered DB rows and dead files in one place.
-        resolved: list[tuple[str, Path]] = []
-        seen_names: set[str] = set()
-        for f in ready_files:
-            if not f.output_path:
-                continue
-            try:
-                absolute = safe_resolve_relative(settings.data_dir, f.output_path)
-            except PathTraversalError:
-                continue
-            if not absolute.exists() or not absolute.is_file():
-                continue
-            stem = sanitise_filename(Path(f.original_filename).stem)
-            # Use the real output extension so exports zip as .pdf/.docx/.epub.
-            ext = Path(f.output_path).suffix or ".md"
-            name = f"{stem}{ext}"
-            n = 1
-            while name in seen_names:
-                n += 1
-                name = f"{stem}-{n}{ext}"
-            seen_names.add(name)
-            resolved.append((name, absolute))
+    # Resolve every path — guards against tampered DB rows and dead files.
+    resolved: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+    for original_filename, output_path in ready_files:
+        try:
+            absolute = safe_resolve_relative(settings.data_dir, output_path)
+        except PathTraversalError:
+            continue
+        if not absolute.is_file():
+            continue
+        stem = sanitise_filename(Path(original_filename).stem)
+        # Use the real output extension so exports zip as .pdf/.docx/.epub.
+        ext = absolute.suffix or ".md"
+        name = f"{stem}{ext}"
+        n = 1
+        while name.lower() in seen_names:
+            n += 1
+            name = f"{stem}-{n}{ext}"
+        seen_names.add(name.lower())
+        resolved.append((name, absolute))
+        media_dir = media_dir_for(absolute)
+        if media_dir.is_dir():
+            for image in sorted(media_dir.iterdir()):
+                if image.is_file() and image.suffix.lower() in MEDIA_EXTENSIONS:
+                    resolved.append((f"{media_dir.name}/{image.name}", image))
 
     if not resolved:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "all output files are missing on disk"
         )
 
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, abspath in resolved:
-            zf.write(abspath, arcname=name)
-    buffer.seek(0)
+    tmp = tempfile.NamedTemporaryFile(  # noqa: SIM115 — closed + removed by the background task
+        prefix="md-converter-", suffix=".zip", delete=False
+    )
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for arcname, abspath in resolved:
+                zf.write(abspath, arcname=arcname)
+    finally:
+        tmp.close()
 
     archive_name = f"md-converter-{job_id}.zip"
-    payload = buffer.getvalue()
-    return StreamingResponse(
-        io.BytesIO(payload),
+    return FileResponse(
+        path=tmp.name,
         media_type="application/zip",
-        headers={
-            "Cache-Control": "private, max-age=0, must-revalidate",
-            "Content-Disposition": f'attachment; filename="{archive_name}"',
-            "Content-Length": str(len(payload)),
-        },
+        filename=archive_name,
+        headers={"Cache-Control": "private, max-age=0, must-revalidate"},
+        background=BackgroundTask(os.unlink, tmp.name),
     )

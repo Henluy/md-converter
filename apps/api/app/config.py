@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Repo root: apps/api/app/config.py -> three levels up
@@ -57,6 +57,18 @@ class Settings(BaseSettings):
     export_input_extensions: str = ".md,.markdown"
     export_input_mime_types: str = "text/plain,text/markdown,text/x-markdown"
 
+    @field_validator("data_dir", mode="after")
+    @classmethod
+    def _anchor_data_dir(cls, value: Path) -> Path:
+        """A relative DATA_DIR (``./data`` in .env) is anchored at the repo root.
+
+        It used to resolve against the process's working directory: dev.sh
+        starts the API and the worker from apps/api, so the data silently
+        landed in apps/api/data, and a process started elsewhere could not
+        find the files the other one wrote.
+        """
+        return value if value.is_absolute() else (REPO_ROOT / value).resolve()
+
     @property
     def allowed_extensions_set(self) -> frozenset[str]:
         return frozenset(
@@ -102,6 +114,9 @@ class Settings(BaseSettings):
     # Engine pandoc uses for markdown → PDF export. WeasyPrint (HTML/CSS) avoids
     # a multi-GB LaTeX toolchain; swap to a LaTeX engine for heavy math/typography.
     export_pdf_engine: str = "weasyprint"
+    # Explicit pandoc binary. Ignored (with a warning) when it does not exist,
+    # so a stale path in .env falls back to the pandoc found on PATH.
+    pandoc_path: str | None = None
 
     # --- Security --------------------------------------------------------
     cors_origins: str = "http://localhost:3000"

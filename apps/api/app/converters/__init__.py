@@ -52,8 +52,9 @@ def build_default_registry() -> dict[str, BaseConverter]:
     from app.config import get_settings
 
     settings = get_settings()
+    pandoc = _configured_pandoc(settings.pandoc_path)
     return {
-        "pandoc": PandocConverter(),
+        "pandoc": PandocConverter(binary=pandoc),
         "pymupdf": PymuPdfConverter(),
         "markitdown": MarkItDownConverter(),
         "ocr": OcrPdfConverter(
@@ -62,8 +63,23 @@ def build_default_registry() -> dict[str, BaseConverter]:
         # Reverse direction: markdown → PDF/DOCX/EPUB. Selected by a job's
         # target_format, not by input-format routing.
         "export-pdf": MarkdownExportConverter(
-            OutputFormat.pdf, pdf_engine=settings.export_pdf_engine
+            OutputFormat.pdf, binary=pandoc, pdf_engine=settings.export_pdf_engine
         ),
-        "export-docx": MarkdownExportConverter(OutputFormat.docx),
-        "export-epub": MarkdownExportConverter(OutputFormat.epub),
+        "export-docx": MarkdownExportConverter(OutputFormat.docx, binary=pandoc),
+        "export-epub": MarkdownExportConverter(OutputFormat.epub, binary=pandoc),
     }
+
+
+def _configured_pandoc(path: str | None) -> str | None:
+    """PANDOC_PATH from settings, or None to let converters search PATH."""
+    import logging
+    import shutil
+
+    if not path:
+        return None
+    if shutil.which(path) is None:
+        logging.getLogger(__name__).warning(
+            "PANDOC_PATH=%s does not exist; using the pandoc found on PATH", path
+        )
+        return None
+    return path

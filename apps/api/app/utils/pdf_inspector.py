@@ -87,6 +87,14 @@ def inspect_pdf(
     sampled = 0
     try:
         with pymupdf.open(str(pdf_path)) as doc:
+            if doc.needs_pass:
+                # Without this check pymupdf fails later with a bare
+                # "ValueError: document closed or encrypted".
+                from app.converters.errors import EncryptedPdfError
+
+                raise EncryptedPdfError(
+                    "PDF protégé par mot de passe : retirez la protection puis réessayez"
+                )
             if doc.page_count == 0:
                 return PdfInspection(flavour=PdfFlavour.unknown)
 

@@ -23,6 +23,17 @@ from app.processors import QualityAssessment
 # can emit one stderr line per glyph issue) never bloats the row.
 _MAX_WARNINGS = 50
 
+# A file in one of these states has already been counted in processed_files.
+_TERMINAL_STATUSES = frozenset({FileStatus.done.value, FileStatus.failed.value})
+
+
+def _bump_processed(session: Session, job_id: UUID) -> None:
+    session.execute(
+        update(JobRow)
+        .where(JobRow.id == job_id)
+        .values(processed_files=JobRow.processed_files + 1)
+    )
+
 
 class JobValidationError(Exception):
     """Raised when create_job inputs violate the configured batch limits."""
@@ -199,6 +210,7 @@ def complete_file(
     if file_row is None:
         raise LookupError(f"file_id={file_id} not found")
 
+    already_counted = file_row.status in _TERMINAL_STATUSES
     file_row.output_path = output_relative_path
     file_row.converter_used = converter_name
     file_row.size_bytes = result.size_bytes
@@ -212,11 +224,8 @@ def complete_file(
         file_row.quality_level = quality.level
     file_row.warnings = warnings[:_MAX_WARNINGS] or None
 
-    session.execute(
-        update(JobRow)
-        .where(JobRow.id == file_row.job_id)
-        .values(processed_files=JobRow.processed_files + 1)
-    )
+    if not already_counted:
+        _bump_processed(session, file_row.job_id)
     return file_row
 
 
@@ -235,14 +244,12 @@ def fail_file(
     if file_row is None:
         raise LookupError(f"file_id={file_id} not found")
 
+    already_counted = file_row.status in _TERMINAL_STATUSES
     file_row.status = FileStatus.failed.value
     file_row.error_message = error_message
 
-    session.execute(
-        update(JobRow)
-        .where(JobRow.id == file_row.job_id)
-        .values(processed_files=JobRow.processed_files + 1)
-    )
+    if not already_counted:
+        _bump_processed(session, file_row.job_id)
     return file_row
 
 

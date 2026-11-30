@@ -4,22 +4,44 @@ import 'highlight.js/styles/github.css';
 
 import { Check, Copy, Download } from 'lucide-react';
 import { useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import remarkGfm from 'remark-gfm';
 import { toast } from 'sonner';
 
 import { Button } from '@/components/ui/button';
+import { fileMediaUrl } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
 
 export interface MarkdownPreviewProps {
   content: string;
+  /** Converted file id: lets relative image paths load from the API. */
+  fileId?: string;
   /** When present, renders a floating "Télécharger" CTA in the bottom-right. */
   downloadUrl?: string;
   className?: string;
 }
 
-export function MarkdownPreview({ content, downloadUrl, className }: MarkdownPreviewProps) {
+// Images extracted by the converter are referenced as ``<stem>_media/<name>``,
+// relative to the .md file. In the browser that path resolved against the
+// page URL (/jobs/<id>) and every image was broken.
+const RELATIVE_MEDIA = /^(?:\.\/)?[^/:?#]+_media\/([^/?#]+)$/;
+
+function mediaUrlTransform(fileId: string | undefined) {
+  return (url: string, key: string): string => {
+    const safe = defaultUrlTransform(url);
+    if (!fileId || key !== 'src') return safe;
+    const match = RELATIVE_MEDIA.exec(url) ?? /^(?:\.\/)?media\/([^/?#]+)$/.exec(url);
+    return match?.[1] ? fileMediaUrl(fileId, match[1]) : safe;
+  };
+}
+
+export function MarkdownPreview({
+  content,
+  fileId,
+  downloadUrl,
+  className,
+}: MarkdownPreviewProps) {
   const [copied, setCopied] = useState(false);
 
   const onCopy = async () => {
@@ -56,6 +78,7 @@ export function MarkdownPreview({ content, downloadUrl, className }: MarkdownPre
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           rehypePlugins={[rehypeHighlight]}
+          urlTransform={mediaUrlTransform(fileId)}
         >
           {content}
         </ReactMarkdown>
